@@ -105,12 +105,18 @@ CUDA_VISIBLE_DEVICES=0 python infer.py \
 
 ## Outputs
 
-Running inference saves textual predictions to `predictions.jsonl`:
+Running inference saves textual predictions to `predictions.jsonl` (one JSON object per line):
 
+```json
+{"idx": 0, "id": "0_p10000980_s54577367_...", "source": "mimic", "question_type": "closed_yes", "question": "Does the right lower lung have pleural effusion?", "answer": "The location of Right lower lung is at <seg>. The answer is Yes", "pred": "The location of Right lower lung is at <seg>. The answer is Yes", "highlight_patches": 0, "alpha": 0.5, "beta": 2.0}
 ```
-outputs/
-└── predictions.jsonl
-```
+
+Key fields used by `eval.py`:
+- `id`: unique `question_id` from the dataset
+- `source`: `"mimic"` or `"vindr"`
+- `question_type`: `"closed_yes"`, `"closed_no"`, `"open_abnormal"`, or `"open_normal"`
+- `answer`: ground-truth answer string
+- `pred`: model-generated prediction string
 
 ---
 
@@ -127,4 +133,6 @@ CUDA_VISIBLE_DEVICES=0 python eval.py --pred ./outputs/predictions.jsonl
 ## Acknowledgements
 
 This codebase is built upon [LISA](https://github.com/dvlab-research/LISA) (Lai et al., CVPR 2024). We thank the LISA authors for open-sourcing their training and model implementation.
+
+
 
