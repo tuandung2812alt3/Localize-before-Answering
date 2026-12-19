@@ -1,10 +1,12 @@
-[IJCAI'25] # **LOBA** — Localizing Before Answering: A Benchmark for Grounded Medical Visual Question Answering
+# [IJCAI'25] LOBA — Localizing Before Answering: A Benchmark for Grounded Medical Visual Question Answering
 
 This repository contains the official code for **LOBA**, accepted at **IJCAI 2025**.
 
-> **Paper:** [Localizing Before Answering: A Benchmark for Grounded Medical Visual Question Answering](https://arxiv.org/abs/2505.00744)
+> **Paper:** [Localizing Before Answering: A Benchmark for Grounded Medical Visual Question Answering](https://arxiv.org/abs/2505.00744)  
+> **Dataset:** [tuandung2812/Heal-MedVQA](https://huggingface.co/datasets/tuandung2812/Heal-MedVQA)
 
-LOBA introduces a grounded medical VQA benchmark that first localizes relevant regions in a medical image before generating a textual answer. The benchmark is built on MIMIC-CXR and  VinDr, and provides paired segmentation masks with clinical questions and answers.
+**LOBA** introduces a grounded medical VQA benchmark (**HEAL-MedVQA**) that first localizes relevant anatomical regions in a medical image before generating a textual answer. The benchmark is built on **MIMIC-CXR** and **VinDr-CXR**, providing paired segmentation masks with clinical questions and answers.
+
 ---
 
 ## Environment Setup
@@ -23,27 +25,26 @@ pip install flash-attn --no-build-isolation
 
 ---
 
-## Dataset Preparation (HealMed-VQA)
-
-The HealMed-VQA dataset is prepared using the provided script.
+## Dataset Preparation (HEAL-MedVQA)
 
 ### Data Annotation
-Download the annotation here. The HuggingFace link includes image IDs, question and answer, and the segmentation mask of the Area of Interest:
-https://huggingface.co/datasets/tuandung2812/Heal-MedVQA
+Download the annotations (image IDs, questions, answers, and anatomical segmentation masks) from HuggingFace:
+- [https://huggingface.co/datasets/tuandung2812/Heal-MedVQA](https://huggingface.co/datasets/tuandung2812/Heal-MedVQA)
 
 ### Download MIMIC-CXR
-Please obtain usage permission and download the MIMIC-CXR dataset from PhysioNet:
-```
-https://physionet.org/content/mimic-cxr/2.1.0/
-```
+Obtain usage permission and download **MIMIC-CXR** from PhysioNet:
+- [https://physionet.org/content/mimic-cxr/2.1.0/](https://physionet.org/content/mimic-cxr/2.1.0/)
 
+### Download VinDr-CXR
+Obtain usage permission and download **VinDr-CXR** from PhysioNet (or Kaggle):
+- [https://physionet.org/content/vindr-cxr/1.0.0/](https://physionet.org/content/vindr-cxr/1.0.0/)
 
 ### Reading the HuggingFace Dataset (`read_data.py`)
 Each row stores `source` (`"mimic"` or `"vindr"`), `image_id`, `mask_rle`, `mask_h`, and `mask_w`:
 
 - **ID encoding & image mapping:**
-  - **MIMIC-CXR (`source == "mimic"`):** `image_id` is encoded as `<subject_id>_<study_id>_<dicom_id>` (e.g. `p10000032_s50414267_02aa804e-...`), where `<subject_id>` is the patient ID. It maps to `files/<subject_id[:3]>/<subject_id>/<study_id>/<dicom_id>.jpg` under the MIMIC-CXR-JPG root.
-  - **VinDr-CXR (`source == "vindr"`):** `image_id` is the VinDr image hash (also used as the patient ID) and maps to `<image_id>.dicom` (or `.jpg`/`.png`) under the VinDr root (`train/` or `test/`).
+  - *MIMIC-CXR* (`source == "mimic"`): `image_id` is `<subject_id>_<study_id>_<dicom_id>` (e.g. `p10000032_s50414267_02aa804e-...`), where `<subject_id>` is the patient ID. Maps to `files/<subject_id[:3]>/<subject_id>/<study_id>/<dicom_id>.jpg` under the MIMIC-CXR-JPG root.
+  - *VinDr-CXR* (`source == "vindr"`): `image_id` is the VinDr image hash (also the patient ID). Maps to `<image_id>.dicom` (or `.jpg`/`.png`) under the VinDr root (`train/` or `test/`).
 - **Mask encoding & decoding:** `mask_rle` is a compressed **COCO-RLE** string paired with `(mask_h, mask_w)`. Decode via `pycocotools.mask.decode({"size": [mask_h, mask_w], "counts": mask_rle.encode("utf-8")})` (wrapped by `decode_mask`) to obtain a `(mask_h, mask_w)` `uint8` binary mask in `{0, 1}`.
 
 ```python
