@@ -276,22 +276,30 @@ def parse_args():
     p.add_argument("--local_rank", type=int, default=0)
 
     # dataset
-    p.add_argument("--dataset_name", required=True, help="HF dataset name, e.g. 'HuggingFaceM4/VQAv2'")
+    p.add_argument("--dataset_name", default="", help="HF dataset name, e.g. 'HuggingFaceM4/VQAv2'")
+    p.add_argument("--hf_dir", default="", help="Local Heal-MedVQA HF parquet dir (loaded via read_data.py)")
+    p.add_argument("--vindr_root", default="./data/vindr")
+    p.add_argument("--mimic_root", default="./data/mimic")
+    p.add_argument("--source", default=None, choices=["vindr", "mimic"])
+    p.add_argument("--seg_token", default="[SEG]")
     p.add_argument("--dataset_config", default=None, help="Optional HF dataset config")
-    p.add_argument("--split", default="validation")
+    p.add_argument("--split", default="test")
     p.add_argument("--text_field", default="question", help="Field containing question/instruction text")
     p.add_argument("--image_field", default="image", help="Field containing image (PIL) or path")
     p.add_argument("--mask_field", default=None, help="Optional field for a binary mask (PIL/path/np). If absent, tries to use LISA pred_masks from a baseline pass.")
-    p.add_argument("--num_samples", type=int, default=16)
+    p.add_argument("--num_samples", type=int, default=0, help="0 = all samples when using --hf_dir")
 
     # highlighting + decoding
+    p.add_argument("--use_attn", action="store_true", default=False, help="Enable attention reweighting + contrastive decoding")
     p.add_argument("--alpha", type=float, default=0.5, help="Contrastive decoding alpha (Eq. 8)")
     p.add_argument("--beta", type=float, default=2.0, help="Attention reweight beta (Eq. 5/6), must be > 0")
-    p.add_argument("--max_new_tokens", type=int, default=128)
+    p.add_argument("--max_new_tokens", type=int, default=48)
     p.add_argument("--mask_threshold", type=float, default=0.5)
 
-    # output
+    # output & evaluation
     p.add_argument("--out_jsonl", default=None, help="Optional path to write outputs as JSONL")
+    p.add_argument("--extractor_model", default="NousResearch/Meta-Llama-3.1-8B-Instruct")
+    p.add_argument("--extractor_bs", type=int, default=32)
 
     return p.parse_args()
 
@@ -307,7 +315,7 @@ def main():
         use_fast=False,
     )
     tokenizer.pad_token = tokenizer.unk_token
-    args.seg_token_idx = tokenizer("[SEG]", add_special_tokens=False).input_ids[0]
+    args.seg_token_idx = tokenizer(args.seg_token, add_special_tokens=False).input_ids[0]
 
     # --- dtype/quant
     torch_dtype = torch.float32
@@ -381,24 +389,31 @@ def main():
     reweighter.patch()
 
     # --- load dataset
-    ds = load_dataset(args.dataset_name, args.dataset_config, split=args.split)
-    n = min(args.num_samples, len(ds))
+    if args.hf_dir:
+        from read_data import load_rgb_image, load_split, resolve_image_path
+
+        df = load_split(args.hf_dir, split=args.split, source=args.source)
+        n = min(args.num_samples, len(df)) if args.num_samples > 0 else len(df)
+        ds = df.iloc[:n].to_dict("records")
+    else:
+        ds = load_dataset(args.dataset_name, args.dataset_config, split=args.split)
+        n = min(args.num_samples, len(ds)) if args.num_samples > 0 else len(ds)
 
     out_f = open(args.out_jsonl, "w", encoding="utf-8") if args.out_jsonl else None
+    eval_rows = []
 
     for i in range(n):
         ex = ds[i]
         text = ex[args.text_field]
-        img = ex[args.image_field]
-
-        # normalize image to RGB PIL
-        if isinstance(img, str):
-            img = Image.open(img).convert("RGB")
-        elif isinstance(img, Image.Image):
-            img = img.convert("RGB")
+        if args.hf_dir:
+            img_path = resolve_image_path(ex["source"], ex["image_id"], args.vindr_root, args.mimic_root)
+            img = load_rgb_image(img_path)
         else:
-            # datasets image type usually already PIL-like
-            img = img.convert("RGB")
+            img = ex[args.image_field]
+            if isinstance(img, str):
+                img = Image.open(img).convert("RGB")
+            else:
+                img = img.convert("RGB")
 
         # Build prompt
         user_text = re.sub(r"\s+", " ", str(text)).strip()
@@ -430,77 +445,81 @@ def main():
         # Tokenize
         input_ids = tokenizer_image_token(prompt, tokenizer, return_tensors="pt").unsqueeze(0).cuda()
 
-        # 1) Determine highlight patches x_hl
+        # 1) Normal inference (default for --hf_dir) OR attention reweighting + contrastive decoding (--use_attn)
         highlight_idx = None
-
-        if args.mask_field is not None and args.mask_field in ex and ex[args.mask_field] is not None:
-            m = ex[args.mask_field]
-            if isinstance(m, str):
-                m = Image.open(m)
-            if isinstance(m, Image.Image):
-                m = m.convert("L")
-                mask_hw = (np.array(m) / 255.0).astype(np.float32)
-            else:
-                mask_hw = np.array(m).astype(np.float32)
-                if mask_hw.max() > 1.0:
-                    mask_hw = mask_hw / 255.0
-
-            # CLIP vit-large-patch14: patch_size=14, typical input 224x224
-            # Use processor size as "clip_h/w"
-            clip_h = int(image_clip.shape[-2])
-            clip_w = int(image_clip.shape[-1])
-            patch_size = 14
-            highlight_idx = mask_to_highlight_indices(mask_hw, clip_h, clip_w, patch_size, threshold=args.mask_threshold)
-            highlight_idx = highlight_idx.to(input_ids.device)
-
+        if not args.use_attn:
+            reweighter.enable(False)
+            out_ids, _ = model.evaluate(
+                image_clip,
+                image_big,
+                input_ids,
+                resize_list,
+                original_size_list,
+                max_new_tokens=args.max_new_tokens,
+                tokenizer=tokenizer,
+            )
         else:
-            # Try to get pred_masks from a baseline LISA evaluate() pass (your demo returns pred_masks)
-            # We only need a mask to choose x_hl.
-            try:
-                reweighter.enable(False)
-                out_ids, pred_masks = model.evaluate(
-                    image_clip,
-                    image_big,
-                    input_ids,
-                    resize_list,
-                    original_size_list,
-                    max_new_tokens=min(64, args.max_new_tokens),
-                    tokenizer=tokenizer,
-                )
-                # pick first non-empty predicted mask
-                mask_hw = None
-                for pm in pred_masks:
-                    if pm is None or pm.shape[0] == 0:
-                        continue
-                    pm = pm.detach().float().cpu().numpy()[0]
-                    mask_hw = (pm > 0).astype(np.float32)
-                    break
+            if args.mask_field is not None and args.mask_field in ex and ex[args.mask_field] is not None:
+                m = ex[args.mask_field]
+                if isinstance(m, str):
+                    m = Image.open(m)
+                if isinstance(m, Image.Image):
+                    m = m.convert("L")
+                    mask_hw = (np.array(m) / 255.0).astype(np.float32)
+                else:
+                    mask_hw = np.array(m).astype(np.float32)
+                    if mask_hw.max() > 1.0:
+                        mask_hw = mask_hw / 255.0
 
-                if mask_hw is not None:
-                    clip_h = int(image_clip.shape[-2])
-                    clip_w = int(image_clip.shape[-1])
-                    patch_size = 14
-                    highlight_idx = mask_to_highlight_indices(mask_hw, clip_h, clip_w, patch_size, threshold=args.mask_threshold)
-                    highlight_idx = highlight_idx.to(input_ids.device)
-            except Exception:
-                highlight_idx = None  # fallback: no highlight
+                clip_h = int(image_clip.shape[-2])
+                clip_w = int(image_clip.shape[-1])
+                patch_size = 14
+                highlight_idx = mask_to_highlight_indices(mask_hw, clip_h, clip_w, patch_size, threshold=args.mask_threshold)
+                highlight_idx = highlight_idx.to(input_ids.device)
+            else:
+                try:
+                    reweighter.enable(False)
+                    out_ids, pred_masks = model.evaluate(
+                        image_clip,
+                        image_big,
+                        input_ids,
+                        resize_list,
+                        original_size_list,
+                        max_new_tokens=min(64, args.max_new_tokens),
+                        tokenizer=tokenizer,
+                    )
+                    mask_hw = None
+                    for pm in pred_masks:
+                        if pm is None or pm.shape[0] == 0:
+                            continue
+                        pm = pm.detach().float().cpu().numpy()[0]
+                        mask_hw = (pm > 0).astype(np.float32)
+                        break
 
-        # 2) Contrastive decoding (Eq. 8)
-        out_ids = contrastive_generate(
-            model=model,
-            tokenizer=tokenizer,
-            input_ids=input_ids,
-            image_clip=image_clip,
-            image_sam=image_big,
-            resize_list=resize_list,
-            original_size_list=original_size_list,
-            reweighter=reweighter if highlight_idx is not None else None,
-            highlight_idx=highlight_idx,
-            alpha=args.alpha,
-            beta=args.beta,
-            max_new_tokens=args.max_new_tokens,
-            eos_token_id=tokenizer.eos_token_id,
-        )
+                    if mask_hw is not None:
+                        clip_h = int(image_clip.shape[-2])
+                        clip_w = int(image_clip.shape[-1])
+                        patch_size = 14
+                        highlight_idx = mask_to_highlight_indices(mask_hw, clip_h, clip_w, patch_size, threshold=args.mask_threshold)
+                        highlight_idx = highlight_idx.to(input_ids.device)
+                except Exception:
+                    highlight_idx = None
+
+            out_ids = contrastive_generate(
+                model=model,
+                tokenizer=tokenizer,
+                input_ids=input_ids,
+                image_clip=image_clip,
+                image_sam=image_big,
+                resize_list=resize_list,
+                original_size_list=original_size_list,
+                reweighter=reweighter if highlight_idx is not None else None,
+                highlight_idx=highlight_idx,
+                alpha=args.alpha,
+                beta=args.beta,
+                max_new_tokens=args.max_new_tokens,
+                eos_token_id=tokenizer.eos_token_id,
+            )
 
         # Decode
         out_ids_1d = out_ids[0]
@@ -513,18 +532,44 @@ def main():
         print(f"\n[{i}] Q: {user_text}\nA: {text_output}\n(highlight_patches={0 if highlight_idx is None else int(highlight_idx.numel())})")
 
         if out_f is not None:
-            out_f.write(json.dumps({
+            rec = {
                 "idx": i,
                 "question": user_text,
-                "answer": text_output,
+                "pred": text_output,
                 "highlight_patches": 0 if highlight_idx is None else int(highlight_idx.numel()),
                 "alpha": args.alpha,
                 "beta": args.beta,
-            }, ensure_ascii=False) + "\n")
+            }
+            if args.hf_dir:
+                rec.update({
+                    "id": ex["question_id"],
+                    "source": ex["source"],
+                    "question_type": ex["question_type"],
+                    "answer": ex["answer"],
+                })
+            out_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
             out_f.flush()
+
+        if args.hf_dir:
+            eval_rows.append({
+                "source": ex["source"],
+                "question_type": ex["question_type"],
+                "answer": ex["answer"],
+                "pred": text_output,
+            })
 
     if out_f is not None:
         out_f.close()
+
+    if eval_rows:
+        from eval import LlamaLabelExtractor, score_predictions
+
+        del model
+        torch.cuda.empty_cache()
+        extractor = LlamaLabelExtractor(args.extractor_model, bs=args.extractor_bs)
+        summary = score_predictions(eval_rows, extractor=extractor)
+        for group, m in summary["metrics"].items():
+            print(f"{group:13s} | F1={m['f1']:.4f} | Precision={m['precision']:.4f} | Recall={m['recall']:.4f}")
 
 
 if __name__ == "__main__":

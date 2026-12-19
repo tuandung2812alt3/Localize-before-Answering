@@ -4,8 +4,7 @@ This repository contains the official code for **LOBA**, accepted at **IJCAI 202
 
 > **Paper:** [Localizing Before Answering: A Benchmark for Grounded Medical Visual Question Answering](https://arxiv.org/abs/2505.00744)
 
-LOBA introduces a grounded medical VQA framework that first localizes relevant regions in a medical image before generating a textual answer. The benchmark is built on MIMIC-CXR and provides paired segmentation masks with clinical questions and answers.
-
+LOBA introduces a grounded medical VQA benchmark that first localizes relevant regions in a medical image before generating a textual answer. The benchmark is built on MIMIC-CXR and  VinDr, and provides paired segmentation masks with clinical questions and answers.
 ---
 
 ## Environment Setup
@@ -38,22 +37,32 @@ Please obtain usage permission and download the MIMIC-CXR dataset from PhysioNet
 https://physionet.org/content/mimic-cxr/2.1.0/
 ```
 
-### Run preparation script
-```bash
-python prepare_healmed_vqa.py \
-  --input_root /path/to/raw/MIMIC-CXR \
-  --output_root ./dataset/MIMIC-CXR
+
+### Reading the HuggingFace Dataset (`read_data.py`)
+Each row stores `source` (`"mimic"` or `"vindr"`), `image_id`, `mask_rle`, `mask_h`, and `mask_w`:
+
+- **ID encoding & image mapping:**
+  - **MIMIC-CXR (`source == "mimic"`):** `image_id` is encoded as `<subject_id>_<study_id>_<dicom_id>` (e.g. `p10000032_s50414267_02aa804e-...`), where `<subject_id>` is the patient ID. It maps to `files/<subject_id[:3]>/<subject_id>/<study_id>/<dicom_id>.jpg` under the MIMIC-CXR-JPG root.
+  - **VinDr-CXR (`source == "vindr"`):** `image_id` is the VinDr image hash (also used as the patient ID) and maps to `<image_id>.dicom` (or `.jpg`/`.png`) under the VinDr root (`train/` or `test/`).
+- **Mask encoding & decoding:** `mask_rle` is a compressed **COCO-RLE** string paired with `(mask_h, mask_w)`. Decode via `pycocotools.mask.decode({"size": [mask_h, mask_w], "counts": mask_rle.encode("utf-8")})` (wrapped by `decode_mask`) to obtain a `(mask_h, mask_w)` `uint8` binary mask in `{0, 1}`.
+
+```python
+from read_data import load_split, load_by_source, parse_hf_id, resolve_image_path, decode_mask
+
+# Load train/test split (all sources or filtered by 'vindr' / 'mimic')
+df = load_split("/path/to/Heal-MedVQA", split="test")
+by_source = load_by_source("/path/to/Heal-MedVQA", split="test")  # {"vindr": ..., "mimic": ...}
+
+row = df.iloc[0]
+# Map HF image_id -> patient_id, study_id, dicom_id, relative path, and local file path
+info = parse_hf_id(row["source"], row["image_id"])
+img_path = resolve_image_path(row["source"], row["image_id"], vindr_root="./data/vindr", mimic_root="./data/mimic")
+
+# Decode COCO-RLE mask_rle -> uint8 binary mask of shape (mask_h, mask_w) in {0, 1}
+mask = decode_mask(row["mask_rle"], row["mask_h"], row["mask_w"])
 ```
 
-### Expected structure
-```
-dataset/
-└── healmed_vqa/
-    ├── images/
-    │   ├── xxx.jpg
-    │   └── ...
-    └── annotations.json
-```
+Pass `--hf_dir /path/to/Heal-MedVQA --vindr_root ./data/vindr --mimic_root ./data/mimic` directly to `train_ds.py` or `infer.py` to train and evaluate on the HuggingFace parquet format.
 
 ---
 
@@ -80,7 +89,7 @@ CUDA_VISIBLE_DEVICES=0 python train_ds.py \
 
 ## Inference
 
-Inference with attention modification is handled by `infer.py`.
+Inference is handled by `infer.py`.
 
 ### Basic command
 ```bash
@@ -95,18 +104,26 @@ CUDA_VISIBLE_DEVICES=0 python infer.py \
 
 ## Outputs
 
-Running inference produces:
-- Segmentation masks
-- Textual answers
-- A JSON file with serialized predictions
+Running inference saves textual predictions to `predictions.jsonl`:
 
 ```
 outputs/
-├── predictions.json
-└── masks/
-    ├── sample_000.png
-    └── ...
+└── predictions.jsonl
 ```
 
 ---
+
+## Evaluation
+
+Evaluate the inference results from `predictions.jsonl` (printed to stdout):
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python eval.py --pred ./outputs/predictions.jsonl
+```
+
+---
+
+## Acknowledgements
+
+This codebase is built upon [LISA](https://github.com/dvlab-research/LISA) (Lai et al., CVPR 2024). We thank the LISA authors for open-sourcing their training and model implementation.
 
