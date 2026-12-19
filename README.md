@@ -108,7 +108,7 @@ CUDA_VISIBLE_DEVICES=0 python infer.py \
 Running inference saves textual predictions to `predictions.jsonl` (one JSON object per line):
 
 ```json
-{"idx": 0, "id": "0_p10000980_s54577367_...", "source": "mimic", "question_type": "closed_yes", "question": "Does the right lower lung have pleural effusion?", "answer": "The location of Right lower lung is at <seg>. The answer is Yes", "pred": "The location of Right lower lung is at <seg>. The answer is Yes", "highlight_patches": 0, "alpha": 0.5, "beta": 2.0}
+{"idx": 0, "id": "0_p10000980_s54577367_...", "source": "mimic", "question_type": "closed_yes", "question": "Does the right lower lung have pleural effusion?", "answer": "The location of Right lower lung is at <seg>. The answer is Yes", "pred": "The location of Right lower lung is at <seg>. The answer is Yes"}
 ```
 
 Key fields used by `eval.py`:
